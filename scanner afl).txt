@@ -1,0 +1,999 @@
+// ===================================================================
+// ADVANCED MULTI-TIMEFRAME MARKET PROFILE SCANNER WITH WEEKLY PROFILE & OTF
+// Based on "Markets in Profile" and "Mind Over Markets" by James Dalton
+// Features: Weekly Profile, One Time Framing, Multi-Timeframe Alignment
+// Ranks ALL stocks based on Daily + Weekly Market Profile confluence
+// Timeframe: 5-minute charts recommended
+// ===================================================================
+
+SetBarsRequired(2000, 0);
+SetOption("NoDefaultColumns", True);
+SetSortColumns(-4); // Sort by Enhanced Score (column 4) descending
+
+// === ENHANCED COLORS FOR INSTITUTIONAL DISPLAY === //
+ColorBrightYellow = colorRGB(255, 215, 0);   // Rich yellow
+ColorBrightRed = colorRGB(220, 20, 60);      // Crimson red  
+ColorSoftGreen = colorRGB(50, 205, 50);      // Lime green
+ColorDeepBlue = colorRGB(30, 144, 255);      // Dodger blue
+ColorInstitutional = colorRGB(75, 0, 130);   // Indigo for institutional signals
+ColorExcess = colorRGB(255, 69, 0);          // Orange red for excess
+ColorBalance = colorRGB(138, 43, 226);       // Blue violet for balance
+ColorHVL = colorRGB(0, 191, 255);           // Deep sky blue for HVL
+ColorLVN = colorRGB(255, 20, 147);          // Deep pink for LVN
+ColorOTF = colorRGB(0, 255, 127);           // Spring green for OTF
+
+// === ENHANCED PARAMETERS === //
+MinRelVolume = Param("Min Relative Volume", 1.2, 1.0, 5.0, 0.1);
+MinMomentum = Param("Min Momentum %", 1.0, 0.5, 5.0, 0.1);
+MinADX = Param("Min ADX for Trend", 20, 15, 40, 1);
+MaxATRPercent = Param("Max ATR % (Low Vol)", 3.0, 1.0, 5.0, 0.1);
+OpenTestTolerance = Param("Open Test Tolerance %", 0.5, 0.2, 1.0, 0.1);
+MinStockPrice = Param("Min Stock Price", 10, 1, 100, 1);
+DiagnosticMode = Param("Diagnostic Mode", 0, 0, 1, 1);
+
+// Market Profile Parameters
+ValueAreaPercentage = Param("Value Area %", 70, 60, 80, 5);
+ExcessThreshold = Param("Excess Threshold %", 0.5, 0.2, 2.0, 0.1);
+BalanceMinDays = Param("Balance Min Days", 3, 2, 7, 1);
+HVLThreshold = Param("HVL Volume Multiplier", 1.5, 1.2, 3.0, 0.1);
+LVNThreshold = Param("LVN Volume Threshold", 0.5, 0.2, 0.8, 0.1);
+InitiativeStrength = Param("Initiative Activity Min", 2.0, 1.0, 5.0, 0.1);
+TPOLookback = Param("TPO Analysis Days", 5, 3, 10, 1);
+
+// NEW: Multi-Timeframe Parameters
+OTFLookback = Param("OTF Days Lookback", 5, 3, 10, 1);
+WeeklyProfileWeight = Param("Weekly Profile Weight %", 30, 10, 50, 5);
+MTFAlignmentBonus = Param("MTF Alignment Bonus", 1.5, 1.0, 3.0, 0.1);
+
+function CalculateTPOConcentration(lookback)
+{
+    TPOHigh = HHV(High, lookback);
+    TPOLow = LLV(Low, lookback);
+    TPORange = TPOHigh - TPOLow;
+    
+    result = 0;
+    VolumeSum = Sum(Volume, lookback);
+    VWClose = Sum(Close * Volume, lookback) / Max(VolumeSum, 1);
+    
+    CloseNearPOC = Abs(Close - VWClose) / Max(VWClose, 0.001) < 0.01;
+    Close1NearPOC = Abs(Ref(Close, -1) - VWClose) / Max(VWClose, 0.001) < 0.01;
+    Close2NearPOC = Abs(Ref(Close, -2) - VWClose) / Max(VWClose, 0.001) < 0.01;
+    Close3NearPOC = Abs(Ref(Close, -3) - VWClose) / Max(VWClose, 0.001) < 0.01;
+    Close4NearPOC = Abs(Ref(Close, -4) - VWClose) / Max(VWClose, 0.001) < 0.01;
+    
+    TPOCount = CloseNearPOC + Close1NearPOC + Close2NearPOC + Close3NearPOC + Close4NearPOC;
+    result = IIf(TPORange > 0, TPOCount / lookback, 0);
+    
+    return result;
+}
+
+function DetectHVLLVN(volumeLookback, priceLookback)
+{
+    AvgVol = MA(Volume, volumeLookback);
+    CurrentVolRatio = Volume / Max(AvgVol, 1);
+    
+    IsHVL = CurrentVolRatio > HVLThreshold AND 
+            Volume > Ref(Volume, -1) * 1.2 AND 
+            Volume > Ref(Volume, -2) * 1.2;
+    
+    PriceGap = Abs(Close - Ref(Close, -1)) / Max(Ref(Close, -1), 0.001);
+    IsLVN = CurrentVolRatio < LVNThreshold AND 
+            PriceGap > 0.005 AND
+            Volume < AvgVol * 0.8;
+    
+    result = IIf(IsHVL, 2, IIf(IsLVN, 1, 0));
+    return result;
+}
+
+function DetectExcessAreas(lookback)
+{
+    PrevHigh = Ref(High, -1);
+    PrevLow = Ref(Low, -1);
+    PrevClose = Ref(Close, -1);
+    PrevRange = PrevHigh - PrevLow;
+    
+    CurrentRange = High - Low;
+    
+    UpperExtension = Max(0, High - PrevHigh);
+    CloseFromHigh = IIf(CurrentRange > 0, (High - Close) / CurrentRange, 0);
+    UpperExcess = UpperExtension > PrevRange * (ExcessThreshold/100) AND 
+                  CloseFromHigh > 0.3 AND
+                  High > PrevHigh;
+    
+    LowerExtension = Max(0, PrevLow - Low);
+    CloseFromLow = IIf(CurrentRange > 0, (Close - Low) / CurrentRange, 0);
+    LowerExcess = LowerExtension > PrevRange * (ExcessThreshold/100) AND 
+                  CloseFromLow > 0.3 AND
+                  Low < PrevLow;
+    
+    result = IIf(UpperExcess, 2, IIf(LowerExcess, 1, 0));
+    return result;
+}
+
+function ClassifyMarketActivity(momentumLookback)
+{
+    RecentMomentum = ROC(Close, momentumLookback);
+    VolumeIncrease = Volume / Max(MA(Volume, momentumLookback), 1);
+    RangeExpansion = (High - Low) / Max(MA(High - Low, momentumLookback), 0.001);
+    
+    InitiativePoints = 0;
+    InitiativePoints = InitiativePoints + IIf(Abs(RecentMomentum) > InitiativeStrength, 1, 0);
+    InitiativePoints = InitiativePoints + IIf(VolumeIncrease > 1.5, 1, 0);
+    InitiativePoints = InitiativePoints + IIf(RangeExpansion > 1.3, 1, 0);
+    InitiativePoints = InitiativePoints + IIf(High > Ref(HHV(High, 5), -1) OR Low < Ref(LLV(Low, 5), -1), 1, 0);
+    
+    ResponsivePoints = 0;
+    ResponsivePoints = ResponsivePoints + IIf(Abs(RecentMomentum) < 1.0, 1, 0);
+    ResponsivePoints = ResponsivePoints + IIf(VolumeIncrease < 1.2, 1, 0);
+    ResponsivePoints = ResponsivePoints + IIf(RangeExpansion < 1.1, 1, 0);
+    
+    result = IIf(InitiativePoints > ResponsivePoints, 1, 0);
+    return result;
+}
+
+function DetectBalanceArea(lookback)
+{
+    Range0 = High - Low;
+    Range1 = Ref(High, -1) - Ref(Low, -1);
+    Range2 = Ref(High, -2) - Ref(Low, -2);
+    Range3 = Ref(High, -3) - Ref(Low, -3);
+    Range4 = Ref(High, -4) - Ref(Low, -4);
+    
+    Balance1 = IIf(Range1 > 0, Abs(Range0 - Range1) / Range1 < 0.3, 0);
+    Balance2 = IIf(Range2 > 0, Abs(Range1 - Range2) / Range2 < 0.3, 0);
+    Balance3 = IIf(Range3 > 0, Abs(Range2 - Range3) / Range3 < 0.3, 0);
+    
+    BalanceCount = Balance1 + Balance2 + Balance3;
+    AvgRange = (Range0 + Range1 + Range2 + Range3 + Range4) / 5;
+    
+    IsInBalance = BalanceCount >= 2;
+    BreakoutPotential = IsInBalance AND Range0 > AvgRange * 1.2;
+    
+    result = IIf(BreakoutPotential, 2, IIf(IsInBalance, 1, 0));
+    return result;
+}
+
+function AnalyzeProfileShape(dayLookback)
+{
+    DayOpen = Ref(Open, -dayLookback);
+    DayHigh = Ref(High, -dayLookback);
+    DayLow = Ref(Low, -dayLookback);
+    DayClose = Ref(Close, -dayLookback);
+    DayRange = DayHigh - DayLow;
+    
+    result = 0;
+    
+    ClosePosition = IIf(DayRange > 0, (DayClose - DayLow) / DayRange, 0.5);
+    OpenPosition = IIf(DayRange > 0, (DayOpen - DayLow) / DayRange, 0.5);
+    
+    PShape = ClosePosition > 0.7 AND OpenPosition < 0.3;
+    bShape = ClosePosition < 0.3 AND OpenPosition > 0.7;
+    BShape = ClosePosition < 0.3 AND OpenPosition < 0.3;
+    DShape = ClosePosition > 0.4 AND ClosePosition < 0.6 AND 
+             OpenPosition > 0.4 AND OpenPosition < 0.6;
+    
+    result = IIf(PShape, 4, IIf(bShape, 3, IIf(BShape, 2, IIf(DShape, 1, 0))));
+    return result;
+}
+
+// === TIME SETUP === //
+OpenTime = 091500;
+FirstHourEnd = 101500;
+OREnd = 093000;
+MarketCloseTime = 153000;
+CurrentTime = TimeNum();
+IsMarketOpen = CurrentTime >= OpenTime AND CurrentTime <= MarketCloseTime;
+
+// === SESSION IDENTIFICATION === //
+NewSession = TimeNum() != Ref(TimeNum(), -1) AND TimeNum() == OpenTime;
+SessionStart = ValueWhen(NewSession, BarIndex());
+BarsSinceOpen = BarIndex() - SessionStart;
+
+// === CALCULATE WEEKLY PROFILE (MUST BE BEFORE USAGE) === //
+// Get weekly data
+WeeklyHigh = TimeFrameGetPrice("H", inWeekly, 0);
+WeeklyLow = TimeFrameGetPrice("L", inWeekly, 0);
+WeeklyClose = TimeFrameGetPrice("C", inWeekly, 0);
+WeeklyOpen = TimeFrameGetPrice("O", inWeekly, 0);
+WeeklyVolume = TimeFrameGetPrice("V", inWeekly, 0);
+
+// Previous week data
+PrevWeekHigh = TimeFrameGetPrice("H", inWeekly, -1);
+PrevWeekLow = TimeFrameGetPrice("L", inWeekly, -1);
+PrevWeekClose = TimeFrameGetPrice("C", inWeekly, -1);
+
+// Weekly Range and POC
+WeeklyRange = WeeklyHigh - WeeklyLow;
+WeeklyPOC = (WeeklyHigh + WeeklyLow + 2*WeeklyClose) / 4;
+
+// Weekly Value Area
+WeeklyVA_Range = WeeklyRange * (ValueAreaPercentage / 100) * 0.5;
+WeeklyVA_High = WeeklyPOC + WeeklyVA_Range;
+WeeklyVA_Low = WeeklyPOC - WeeklyVA_Range;
+
+// Previous Week Value Area
+PrevWeekRange = PrevWeekHigh - PrevWeekLow;
+PrevWeekPOC = (PrevWeekHigh + PrevWeekLow + 2*PrevWeekClose) / 4;
+PrevWeekVA_Range = PrevWeekRange * (ValueAreaPercentage / 100) * 0.5;
+PrevWeekVA_High = PrevWeekPOC + PrevWeekVA_Range;
+PrevWeekVA_Low = PrevWeekPOC - PrevWeekVA_Range;
+
+// === CALCULATE ONE TIME FRAMING (MUST BE BEFORE USAGE) === //
+// OTF tracks if daily value areas are consistently higher or lower
+OTF_Up_Count = 0;
+OTF_Down_Count = 0;
+
+// Check last 5 days for OTF direction
+for(i = 1; i <= OTFLookback; i++)
+{
+    // Get daily data for OTF calculation
+    DayHigh_i = Ref(TimeFrameGetPrice("H", inDaily, -i+1), 0);
+    DayLow_i = Ref(TimeFrameGetPrice("L", inDaily, -i+1), 0);
+    DayClose_i = Ref(TimeFrameGetPrice("C", inDaily, -i+1), 0);
+    
+    PrevDayHigh_i = Ref(TimeFrameGetPrice("H", inDaily, -i), 0);
+    PrevDayLow_i = Ref(TimeFrameGetPrice("L", inDaily, -i), 0);
+    PrevDayClose_i = Ref(TimeFrameGetPrice("C", inDaily, -i), 0);
+    
+    CurrentVA_Mid = (DayHigh_i + DayLow_i + 2*DayClose_i) / 4;
+    PrevVA_Mid = (PrevDayHigh_i + PrevDayLow_i + 2*PrevDayClose_i) / 4;
+    
+    // Count OTF direction
+    OTF_Up = CurrentVA_Mid > PrevVA_Mid;
+    OTF_Down = CurrentVA_Mid < PrevVA_Mid;
+    
+    OTF_Up_Count = OTF_Up_Count + OTF_Up;
+    OTF_Down_Count = OTF_Down_Count + OTF_Down;
+}
+
+// Determine OTF bias
+OTF_Bullish = OTF_Up_Count > (OTFLookback * 0.6); // 60% or more days up
+OTF_Bearish = OTF_Down_Count > (OTFLookback * 0.6); // 60% or more days down
+OTF_Neutral = NOT OTF_Bullish AND NOT OTF_Bearish;
+
+// OTF Strength (0 to 1)
+OTF_Strength = Max(OTF_Up_Count, OTF_Down_Count) / OTFLookback;
+
+// === PREVIOUS DAILY SESSION DATA === //
+PDH = TimeFrameGetPrice("H", inDaily, -1);
+PDL = TimeFrameGetPrice("L", inDaily, -1);
+PDC = TimeFrameGetPrice("C", inDaily, -1);
+PDO = TimeFrameGetPrice("O", inDaily, -1);
+
+// Previous day analysis
+PD_Range = PDH - PDL;
+PD_Body = Abs(PDC - PDO);
+PD_BodyPercent = IIf(PD_Range > 0, (PD_Body / PD_Range) * 100, 0);
+
+// Daily Value Area calculation
+PDVA_Range = PD_Range * (ValueAreaPercentage / 100) * 0.5;
+PD_POC = (PDH + PDL + 2*PDC) / 4;
+PDVA_High_Enhanced = PD_POC + PDVA_Range;
+PDVA_Low_Enhanced = PD_POC - PDVA_Range;
+
+// === MULTI-TIMEFRAME POSITIONING === //
+// Current price vs Weekly levels
+CurrentAboveWeeklyVA = Close > WeeklyVA_High;
+CurrentBelowWeeklyVA = Close < WeeklyVA_Low;
+CurrentInWeeklyVA = Close >= WeeklyVA_Low AND Close <= WeeklyVA_High;
+CurrentAboveWeeklyPOC = Close > WeeklyPOC;
+
+// Current price vs Previous Week levels
+AbovePrevWeekVA = Close > PrevWeekVA_High;
+BelowPrevWeekVA = Close < PrevWeekVA_Low;
+
+// Weekly trend analysis
+WeeklyUptrend = WeeklyPOC > PrevWeekPOC;
+WeeklyDowntrend = WeeklyPOC < PrevWeekPOC;
+
+// === MARKET PROFILE ANALYSIS (DAILY) === //
+HVL_LVN_Type = DetectHVLLVN(20, 5);
+IsHVL = HVL_LVN_Type == 2;
+IsLVN = HVL_LVN_Type == 1;
+HVLScore = IIf(IsHVL, 2.0, IIf(IsLVN, 0.5, 1.0));
+
+ExcessType = DetectExcessAreas(1);
+UpperExcess = ExcessType == 2;
+LowerExcess = ExcessType == 1;
+ExcessScore = IIf(UpperExcess OR LowerExcess, 2.0, 0.5);
+
+ActivityType = ClassifyMarketActivity(5);
+IsInitiativeActivity = ActivityType == 1;
+InitiativeScore = IIf(IsInitiativeActivity, 2.0, 0.5);
+
+BalanceStatus = DetectBalanceArea(BalanceMinDays);
+InBalance = BalanceStatus == 1;
+BalanceBreakout = BalanceStatus == 2;
+BalanceScore = IIf(BalanceBreakout, 2.5, IIf(InBalance, 1.0, 0.5));
+
+TPOConcentration = CalculateTPOConcentration(TPOLookback);
+TPOScore = TPOConcentration * 5;
+
+ProfileShapeType = AnalyzeProfileShape(1);
+PShape = ProfileShapeType == 4;
+bShape = ProfileShapeType == 3;
+BShape = ProfileShapeType == 2;
+DShape = ProfileShapeType == 1;
+ProfileShapeScore = IIf(PShape OR bShape, 1.5, IIf(DShape, 1.2, IIf(BShape, 0.8, 0.5)));
+
+// Failed Auction Detection
+PrevSessionHigh = Ref(PDH, 0);
+PrevSessionLow = Ref(PDL, 0);
+FailedAuctionHigh = Open > PrevSessionHigh AND Close < PrevSessionHigh;
+FailedAuctionLow = Open < PrevSessionLow AND Close > PrevSessionLow;
+FailedAuction = FailedAuctionHigh OR FailedAuctionLow;
+FailedAuctionScore = IIf(FailedAuction, -0.5, 0);
+
+// Poor High/Low Detection
+PoorHigh = High > PDH AND Close < (High - (High - Low) * 0.2);
+PoorLow = Low < PDL AND Close > (Low + (High - Low) * 0.2);
+PoorStructure = PoorHigh OR PoorLow;
+PoorStructureScore = IIf(PoorStructure, -0.3, 0);
+
+// === D-SHAPED PROFILE DETECTION === //
+PD_StrongRange = PD_Range > ATR(20) * 1.5;
+PD_DirectionalMove = PD_BodyPercent > 60;
+PD_MinimalWicks = IIf(PD_Range > 0, (Max(PDH - Max(PDO, PDC), 0) + Max(Min(PDO, PDC) - PDL, 0)) / PD_Range < 0.3, 0);
+
+PD_BullishD = PDC > (PDL + PD_Range * 0.7) AND 
+              Min(PDO, PDC) < (PDL + PD_Range * 0.4) AND
+              PD_DirectionalMove AND PD_StrongRange;
+
+PD_BearishD = PDC < (PDH - PD_Range * 0.7) AND 
+              Max(PDO, PDC) > (PDH - PD_Range * 0.4) AND
+              PD_DirectionalMove AND PD_StrongRange;
+
+PD_D_Shape = PD_BullishD OR PD_BearishD;
+DShapeScore = IIf(PD_D_Shape, 1.5, 0.5);
+
+// === TODAY'S SESSION LEVELS === //
+TodayOpen = ValueWhen(NewSession, Open);
+SessionHigh = HighestSince(NewSession, High);
+SessionLow = LowestSince(NewSession, Low);
+
+// === OPEN TO HIGH/LOW ANALYSIS (NEW) === //
+// Measures auction direction from open
+OpenToHigh = High - TodayOpen;
+OpenToLow = TodayOpen - Low;
+OpenToHighPercent = IIf(TodayOpen > 0, (OpenToHigh / TodayOpen) * 100, 0);
+OpenToLowPercent = IIf(TodayOpen > 0, (OpenToLow / TodayOpen) * 100, 0);
+
+// Auction Direction Score
+AuctionUpBias = OpenToHighPercent > OpenToLowPercent * 1.5; // Strong up auction
+AuctionDownBias = OpenToLowPercent > OpenToHighPercent * 1.5; // Strong down auction
+AuctionBalanced = NOT AuctionUpBias AND NOT AuctionDownBias;
+
+// Open Position within day's range
+DayRange = High - Low;
+OpenPositionInRange = IIf(DayRange > 0, (TodayOpen - Low) / DayRange, 0.5);
+StrongOpenHigh = OpenPositionInRange > 0.7; // Open in upper 30%
+StrongOpenLow = OpenPositionInRange < 0.3; // Open in lower 30%
+
+// Auction Score based on open dynamics
+AuctionScore = IIf(AuctionUpBias AND StrongOpenLow, 2.0,  // Up from low open
+                  IIf(AuctionDownBias AND StrongOpenHigh, 2.0, // Down from high open
+                     IIf(AuctionBalanced, 1.0, 0.5))); // Balanced or weak
+
+// === OPENING RANGE ANALYSIS === //
+OR_InProgress = IsMarketOpen AND BarsSinceOpen <= 3;
+OR_Complete = BarsSinceOpen > 3 AND IsMarketOpen;
+OR_High = ValueWhen(BarsSinceOpen == 3, HighestSince(NewSession, High));
+OR_Low = ValueWhen(BarsSinceOpen == 3, LowestSince(NewSession, Low));
+OR_Range = OR_High - OR_Low;
+
+OR_Breakout_Up = Close > OR_High;
+OR_Breakout_Down = Close < OR_Low;
+OR_Score = IIf(OR_Breakout_Up OR OR_Breakout_Down, 1.5, 0.5);
+
+// === INITIAL BALANCE (ENHANCED WITH EXTENSIONS) === //
+IB_Complete = BarsSinceOpen > 12 AND IsMarketOpen;
+IB_High = ValueWhen(BarsSinceOpen == 12, HighestSince(NewSession, High));
+IB_Low = ValueWhen(BarsSinceOpen == 12, LowestSince(NewSession, Low));
+IB_Range = IB_High - IB_Low;
+
+// IB Extension Analysis
+IB_Extension_Up = High > IB_High;
+IB_Extension_Down = Low < IB_Low;
+IB_Extension_Ratio = IIf(IB_Range > 0, Max(High - IB_High, IB_Low - Low) / IB_Range, 0);
+
+// IB Extension Types (Dalton's classifications)
+IB_Range_Extension = IB_Extension_Ratio > 0 AND IB_Extension_Ratio <= 0.5; // Normal extension
+IB_Range_Extension_2x = IB_Extension_Ratio > 0.5 AND IB_Extension_Ratio <= 1.0; // 2x IB
+IB_Range_Extension_3x = IB_Extension_Ratio > 1.0; // 3x IB or more - trend day
+
+// IB Breakout with Volume (moved after RelativeVolume defined)
+IB_Breakout_Confirmed = 0; // Will be set later after RelativeVolume is defined
+
+// Enhanced IB Score
+IB_Score = IIf(IB_Range_Extension_3x, 2.5, // Trend day
+              IIf(IB_Range_Extension_2x, 1.5, // Range extension day
+                 IIf(IB_Range_Extension, 1.0, // Normal day
+                    IIf(IB_Extension_Ratio > 0, 0.5, 0.3)))); // Minimal extension
+
+// === POOR HIGH/LOW DETECTION (ENHANCED) === //
+// Poor High: Makes new high but closes in lower portion
+// Poor Low: Makes new low but closes in upper portion
+
+// Daily Poor Structure
+DailyPoorHigh = High > PDH AND 
+                Close < (Low + (High - Low) * 0.3) AND // Closed in lower 30%
+                Volume > AvgVolume20; // With volume
+
+DailyPoorLow = Low < PDL AND 
+               Close > (High - (High - Low) * 0.3) AND // Closed in upper 30%
+               Volume > AvgVolume20;
+
+// Weekly Poor Structure
+WeeklyPoorHigh = High > WeeklyHigh AND 
+                 Close < (Low + (High - Low) * 0.3);
+
+WeeklyPoorLow = Low < WeeklyLow AND 
+                Close > (High - (High - Low) * 0.3);
+
+// Combined Poor Structure
+PoorHigh = DailyPoorHigh OR WeeklyPoorHigh;
+PoorLow = DailyPoorLow OR WeeklyPoorLow;
+PoorStructure = PoorHigh OR PoorLow;
+
+// Poor Structure Score (negative as it's bearish for direction)
+PoorStructureScore = IIf(DailyPoorHigh AND WeeklyPoorHigh, -1.0, // Very poor
+                        IIf(PoorHigh OR PoorLow, -0.5, 0));
+
+// === FAILED AUCTION DETECTION (ENHANCED) === //
+// Failed Auction: Price attempts to auction beyond reference but fails
+
+// Daily Failed Auctions
+DailyFailedAuctionHigh = Open > PDH AND Close < PDH AND 
+                         High > PDH AND Volume > AvgVolume20;
+
+DailyFailedAuctionLow = Open < PDL AND Close > PDL AND 
+                        Low < PDL AND Volume > AvgVolume20;
+
+// Weekly Failed Auctions  
+WeeklyFailedAuctionHigh = Close > PrevWeekHigh AND 
+                          Ref(Close, -1) < PrevWeekHigh; // Rejected from weekly high
+
+WeeklyFailedAuctionLow = Close < PrevWeekLow AND 
+                         Ref(Close, -1) > PrevWeekLow; // Rejected from weekly low
+
+// Combined Failed Auctions
+FailedAuctionHigh = DailyFailedAuctionHigh OR WeeklyFailedAuctionHigh;
+FailedAuctionLow = DailyFailedAuctionLow OR WeeklyFailedAuctionLow;
+FailedAuction = FailedAuctionHigh OR FailedAuctionLow;
+
+// Failed Auction Score (negative as it indicates rejection)
+FailedAuctionScore = IIf(DailyFailedAuctionHigh AND WeeklyFailedAuctionHigh, -1.5,
+                        IIf(DailyFailedAuctionLow AND WeeklyFailedAuctionLow, -1.5,
+                           IIf(FailedAuction, -0.75, 0)));
+
+// === WEEKLY REFERENCE LEVELS (ENHANCED) === //
+// Weekly Opening Gap
+WeeklyOpeningGap = WeeklyOpen - PrevWeekClose;
+WeeklyGapUp = WeeklyOpeningGap > 0;
+WeeklyGapDown = WeeklyOpeningGap < 0;
+
+// Weekly Developing Value
+WeeklyDevelopingVAHigh = WeeklyPOC + (WeeklyRange * 0.35);
+WeeklyDevelopingVALow = WeeklyPOC - (WeeklyRange * 0.35);
+
+// Position relative to all weekly references
+AboveAllWeeklyLevels = Close > WeeklyHigh AND Close > WeeklyDevelopingVAHigh;
+BelowAllWeeklyLevels = Close < WeeklyLow AND Close < WeeklyDevelopingVALow;
+
+// Weekly Reference Score
+WeeklyReferenceScore = IIf(AboveAllWeeklyLevels AND WeeklyGapUp, 2.5,
+                          IIf(BelowAllWeeklyLevels AND WeeklyGapDown, -2.5,
+                             IIf(CurrentAboveWeeklyVA, 1.5,
+                                IIf(CurrentBelowWeeklyVA, -1.5, 0))));
+
+// === INTRADAY REFERENCE LEVELS (ENHANCED) === //
+// Key intraday levels for context
+IntradayMidpoint = (SessionHigh + SessionLow) / 2;
+IntradayVWAP = Sum(Close * Volume, BarsSinceOpen) / Sum(Volume, BarsSinceOpen);
+
+// Position relative to intraday references
+AboveIntradayMid = Close > IntradayMidpoint;
+AboveVWAP = Close > IntradayVWAP;
+
+// Intraday Range Analysis
+IntradayRange = SessionHigh - SessionLow;
+IntradayRangePercent = IIf(TodayOpen > 0, (IntradayRange / TodayOpen) * 100, 0);
+
+// Intraday Trend Strength
+IntradayTrending = IntradayRangePercent > 2.0 AND (Close > IntradayVWAP OR Close < IntradayVWAP);
+IntradayRangebound = IntradayRangePercent < 1.0;
+
+// Intraday Reference Score
+IntradayScore = IIf(IntradayTrending AND AboveVWAP, 2.0,
+                   IIf(IntradayTrending AND NOT AboveVWAP, -2.0,
+                      IIf(IntradayRangebound, 0.5, 1.0)));
+
+// === VOLUME ANALYSIS === //
+AvgVolume20 = MA(Volume, 20);
+RelativeVolume = Volume / Max(AvgVolume20, 1);
+VolumeMA5 = MA(Volume, 5);
+VolumeMA20 = MA(Volume, 20);
+VolumeAcceleration = VolumeMA5 / Max(VolumeMA20, 1);
+VolumeScore = Min(RelativeVolume, 3);
+
+// === MOMENTUM & TREND ANALYSIS === //
+Price5BarROC = ROC(Close, 5);
+Price3BarROC = ROC(Close, 3);
+Price1BarROC = ROC(Close, 1);
+TrendStrength = ADX(14);
+
+DIPlus = PDI(14);
+DIMinus = MDI(14);
+BullishTrend = DIPlus > DIMinus;
+BearishTrend = DIMinus > DIPlus;
+
+MomentumScore = Min(Abs(Price5BarROC) / 2, 3);
+TrendScore = Min(TrendStrength / 20, 2);
+
+// === SINGLE PRINTS ANALYSIS (MOVED AFTER VOLUME DEFINED) === //
+// Single prints are price levels traded only once - show directional conviction
+// Detect price gaps (proxy for single prints)
+GapUp = Low > Ref(High, -1);
+GapDown = High < Ref(Low, -1);
+
+// Single Print Zones (areas of low time at price)
+// Using ATR20 that's already defined
+FastMoveUp = (Close - Ref(Close, -3)) / Max(ATR20, 0.001) > 2; // Moved >2 ATRs in 3 bars
+FastMoveDown = (Ref(Close, -3) - Close) / Max(ATR20, 0.001) > 2;
+
+// Single Print Buying/Selling
+SinglePrintBuying = (GapUp OR FastMoveUp) AND Volume > AvgVolume20 * 1.5;
+SinglePrintSelling = (GapDown OR FastMoveDown) AND Volume > AvgVolume20 * 1.5;
+
+// Single Print Score
+SinglePrintScore = IIf(SinglePrintBuying, 2.0,
+                      IIf(SinglePrintSelling, -1.0, // Negative for selling
+                         IIf(GapUp OR GapDown, 0.5, 0)));
+
+// === TAILS AND SPIKES ANALYSIS (NEW) === //
+// Tails show rejection from levels
+UpperTail = High - Max(Open, Close);
+LowerTail = Min(Open, Close) - Low;
+BodySize = Abs(Close - Open);
+CandleRange = High - Low;
+
+// Tail ratios
+UpperTailRatio = IIf(CandleRange > 0, UpperTail / CandleRange, 0);
+LowerTailRatio = IIf(CandleRange > 0, LowerTail / CandleRange, 0);
+
+// Significant tails (>50% of candle range)
+SignificantUpperTail = UpperTailRatio > 0.5 AND UpperTail > ATR20 * 0.3;
+SignificantLowerTail = LowerTailRatio > 0.5 AND LowerTail > ATR20 * 0.3;
+
+// Late Spike Detection (last 30 minutes)
+LateSessionTime = CurrentTime >= 152500; // After 3:25 PM
+LateSpike = LateSessionTime AND 
+            (Price1BarROC > 1.0 OR Price1BarROC < -1.0) AND
+            RelativeVolume > 2.0;
+
+// Spike Score
+SpikeScore = IIf(LateSpike AND Price1BarROC > 0, 1.5,  // Late buying spike
+                IIf(LateSpike AND Price1BarROC < 0, -1.5, // Late selling spike
+                   IIf(SignificantUpperTail, -0.5,         // Upper tail rejection
+                      IIf(SignificantLowerTail, 0.5, 0)))); // Lower tail support
+
+// === PPOC (Previous Point of Control) Analysis === //
+// PPOC is previous day's most traded price level
+PPOC = PD_POC; // We already calculate this
+PPOCTest = Low <= PPOC * 1.001 AND High >= PPOC * 0.999; // Price tested PPOC
+PPOCSupport = PPOCTest AND Close > PPOC; // PPOC acted as support
+PPOCResistance = PPOCTest AND Close < PPOC; // PPOC acted as resistance
+
+// Current day POC approximation
+TodayVWAP = Sum(Close * Volume, BarsSinceOpen + 1) / Max(Sum(Volume, BarsSinceOpen + 1), 1);
+TodayPOC = TodayVWAP; // Using VWAP as POC proxy
+
+// POC migration (bullish if today's POC > yesterday's)
+POCMigrationUp = TodayPOC > PPOC;
+POCMigrationDown = TodayPOC < PPOC;
+
+// PPOC Score
+PPOCScore = IIf(PPOCSupport AND POCMigrationUp, 2.0,
+               IIf(PPOCResistance AND POCMigrationDown, -2.0,
+                  IIf(PPOCTest, 1.0, 0)));
+
+// === VOLATILITY ANALYSIS === //
+ATR20 = ATR(20); // Define ATR20 first
+ATRPercent = (ATR20 / Close) * 100;
+VolatilityScore = IIf(ATRPercent > 1 AND ATRPercent < 4, 1.5, 
+                      IIf(ATRPercent > 0.5 AND ATRPercent < 5, 1.0, 0.5));
+
+// === IB BREAKOUT CONFIRMATION (NOW AFTER VOLUME DEFINED) === //
+IB_Breakout_Confirmed = (IB_Extension_Up OR IB_Extension_Down) AND RelativeVolume > 1.5;
+
+// Update IB Score with confirmation
+IB_Score = IIf(IB_Range_Extension_3x AND IB_Breakout_Confirmed, 3.0, // Confirmed trend day
+              IIf(IB_Range_Extension_2x AND IB_Breakout_Confirmed, 2.0, // Confirmed range extension
+                 IB_Score)); // Keep basic score if not confirmed
+
+// === MOMENTUM & VOLUME AT KEY LEVELS (MOVED HERE AFTER VARIABLES DEFINED) === //
+// Check momentum when crossing Value Areas
+CrossingDailyVAHigh = Cross(Close, PDVA_High_Enhanced) OR Cross(PDVA_High_Enhanced, Close);
+CrossingDailyVALow = Cross(Close, PDVA_Low_Enhanced) OR Cross(PDVA_Low_Enhanced, Close);
+CrossingDailyPOC = Cross(Close, PD_POC) OR Cross(PD_POC, Close);
+
+CrossingWeeklyVAHigh = Cross(Close, WeeklyVA_High) OR Cross(WeeklyVA_High, Close);
+CrossingWeeklyVALow = Cross(Close, WeeklyVA_Low) OR Cross(WeeklyVA_Low, Close);
+CrossingWeeklyPOC = Cross(Close, WeeklyPOC) OR Cross(WeeklyPOC, Close);
+
+// Volume surge at key levels (now RelativeVolume is defined)
+VolumeAtCross = IIf(CrossingDailyVAHigh OR CrossingDailyVALow OR CrossingDailyPOC OR
+                    CrossingWeeklyVAHigh OR CrossingWeeklyVALow OR CrossingWeeklyPOC,
+                    RelativeVolume, 1);
+
+// Momentum at key levels (now Price5BarROC is defined)
+MomentumAtCross = IIf(CrossingDailyVAHigh OR CrossingDailyVALow OR CrossingDailyPOC OR
+                      CrossingWeeklyVAHigh OR CrossingWeeklyVALow OR CrossingWeeklyPOC,
+                      Abs(Price5BarROC), 0);
+
+// Key Level Interaction Score
+KeyLevelScore = IIf(VolumeAtCross > 2.0 AND MomentumAtCross > 2.0, 2.5, // Strong break
+                   IIf(VolumeAtCross > 1.5 AND MomentumAtCross > 1.0, 1.5, // Normal break
+                      IIf(VolumeAtCross > 1.0 OR MomentumAtCross > 0.5, 1.0, 0.5))); // Weak
+
+// === VALUE AREA ANALYSIS (DAILY) === //
+OpenAbovePOC = TodayOpen > PD_POC;
+OpenBelowPOC = TodayOpen < PD_POC;
+CurrentAboveVA = Close > PDVA_High_Enhanced;
+CurrentBelowVA = Close < PDVA_Low_Enhanced;
+CurrentInVA = Close >= PDVA_Low_Enhanced AND Close <= PDVA_High_Enhanced;
+
+VA_Score = IIf(CurrentAboveVA AND BullishTrend, 2.0,
+              IIf(CurrentBelowVA AND BearishTrend, 2.0,
+                 IIf(CurrentInVA, 1.0, 0.5)));
+
+// === ENHANCED BALANCE AREA SCORING (NOW AFTER ALL VARIABLES DEFINED) === //
+// Balance areas with volume confirmation
+BalanceWithVolume = InBalance AND RelativeVolume < 1.2; // Low volume in balance
+BalanceBreakoutConfirmed = BalanceBreakout AND RelativeVolume > 1.5 AND Abs(Price5BarROC) > 1.5;
+
+// Enhanced Balance Score
+EnhancedBalanceScore = IIf(BalanceBreakoutConfirmed, 3.0, // Confirmed breakout
+                           IIf(BalanceBreakout, 2.0, // Potential breakout
+                              IIf(BalanceWithVolume, 1.5, // Building energy
+                                 IIf(InBalance, 1.0, 0.5)))); // Normal
+
+BalanceScore = EnhancedBalanceScore; // Now use the enhanced score
+
+// === MULTI-TIMEFRAME ALIGNMENT SCORING === //
+// Daily-Weekly Alignment
+DW_Alignment_Bull = BullishTrend AND WeeklyUptrend AND CurrentAboveWeeklyPOC;
+DW_Alignment_Bear = BearishTrend AND WeeklyDowntrend AND NOT CurrentAboveWeeklyPOC;
+DW_Alignment = IIf(DW_Alignment_Bull OR DW_Alignment_Bear, 1, 0);
+
+// OTF Alignment
+OTF_Aligned_Bull = OTF_Bullish AND BullishTrend;
+OTF_Aligned_Bear = OTF_Bearish AND BearishTrend;
+OTF_Alignment = IIf(OTF_Aligned_Bull OR OTF_Aligned_Bear, 1, 0);
+
+// Weekly Position Score
+WeeklyPositionScore = IIf(CurrentAboveWeeklyVA AND WeeklyUptrend, 2.5,
+                          IIf(CurrentBelowWeeklyVA AND WeeklyDowntrend, 2.5,
+                             IIf(CurrentInWeeklyVA, 1.5,
+                                IIf(AbovePrevWeekVA, 2.0,
+                                   IIf(BelowPrevWeekVA AND NOT WeeklyUptrend, 2.0, 1.0)))));
+
+// Multi-Timeframe Confluence Score
+MTF_Confluence = (DW_Alignment * 2.0) + 
+                 (OTF_Alignment * 2.0) + 
+                 (OTF_Strength * 1.5) +
+                 (WeeklyPositionScore * 0.5);
+
+// === PATTERN DETECTION === //
+TestZoneUpper = TodayOpen * (1 + OpenTestTolerance/100);
+TestZoneLower = TodayOpen * (1 - OpenTestTolerance/100);
+TestedOpen = Low <= TestZoneUpper AND High >= TestZoneLower;
+
+OD_Bull_Potential = OR_Complete AND 
+                    Close > OR_High AND
+                    Low > TodayOpen * (1 - OpenTestTolerance/100) AND
+                    BarsSinceOpen <= 8;
+
+OD_Bear_Potential = OR_Complete AND 
+                    Close < OR_Low AND
+                    High < TodayOpen * (1 + OpenTestTolerance/100) AND
+                    BarsSinceOpen <= 8;
+
+OTD_Bull_Potential = OR_Complete AND 
+                     TestedOpen AND
+                     Close > OR_High AND
+                     BarsSinceOpen <= 12;
+
+OTD_Bear_Potential = OR_Complete AND 
+                     TestedOpen AND
+                     Close < OR_Low AND
+                     BarsSinceOpen <= 12;
+
+PatternScore = IIf(OD_Bull_Potential OR OD_Bear_Potential, 2.0,
+                  IIf(OTD_Bull_Potential OR OTD_Bear_Potential, 1.5, 0.5));
+
+// === LIQUIDITY SCORE === //
+LiquidityScore = IIf(Close > 100, 1.5,
+                    IIf(Close > 50, 1.2,
+                       IIf(Close > 20, 1.0,
+                          IIf(Close > MinStockPrice, 0.8, 0.5))));
+
+// === DIRECTION SIGNAL === //
+MTF_BullishSignal = BullishTrend AND OTF_Bullish AND WeeklyUptrend AND CurrentAboveWeeklyPOC;
+MTF_BearishSignal = BearishTrend AND OTF_Bearish AND WeeklyDowntrend AND NOT CurrentAboveWeeklyPOC;
+
+Direction = WriteIf(MTF_BullishSignal, "STRONG BUY",
+                   WriteIf(BullishTrend AND (OTF_Bullish OR WeeklyUptrend), "BUY",
+                          WriteIf(MTF_BearishSignal, "STRONG SELL",
+                                 WriteIf(BearishTrend AND (OTF_Bearish OR WeeklyDowntrend), "SELL", 
+                                        "NEUTRAL"))));
+
+// === COMPREHENSIVE MULTI-TIMEFRAME SCORING === //
+// Daily Market Profile (18% - adjusted)
+Daily_MP_Component = (HVLScore * 0.04) +
+                     (ExcessScore * 0.03) +
+                     (InitiativeScore * 0.04) +
+                     (BalanceScore * 0.04) +
+                     (TPOScore * 0.02) +
+                     (ProfileShapeScore * 0.01);
+
+// Weekly Profile Component (10% - adjusted)
+Weekly_Component = (WeeklyPositionScore * 0.05) +
+                   (IIf(WeeklyUptrend OR WeeklyDowntrend, 1.5, 0.5) * 0.03) +
+                   (WeeklyReferenceScore * 0.02);
+
+// Multi-Timeframe Component (12%)
+MTF_Component = (MTF_Confluence * 0.12);
+
+// Traditional Technical (8%)
+Tech_Component = (MomentumScore * 0.03) +
+                 (VolumeScore * 0.03) +
+                 (TrendScore * 0.02);
+
+// Structure Components (12% - increased)
+Structure_Component = (PatternScore * 0.02) +
+                     (OR_Score * 0.02) +
+                     (IB_Score * 0.04) +      // Increased IB importance
+                     (VA_Score * 0.04);
+
+// Auction & Key Level Components (15%)
+Auction_Component = (AuctionScore * 0.05) +
+                   (KeyLevelScore * 0.04) +
+                   (SinglePrintScore * 0.03) +  // Single prints
+                   (IntradayScore * 0.03);      // Intraday references
+
+// NEW: Advanced Market Profile Component (20%)
+Advanced_MP_Component = (PPOCScore * 0.06) +        // PPOC is critical
+                       (SpikeScore * 0.05) +         // Late spikes and tails
+                       (IIf(NOT PoorStructure, 1.0, 0) * 0.05) + // No poor structure is good
+                       (IIf(NOT FailedAuction, 1.0, 0) * 0.04);  // No failed auction is good
+
+// Special Components (5%)
+Special_Component = (DShapeScore * 0.025) +
+                   (LiquidityScore * 0.025);
+
+// FINAL COMPREHENSIVE MULTI-TIMEFRAME SCORE
+BaseScore = (Daily_MP_Component + Weekly_Component + MTF_Component + 
+             Tech_Component + Structure_Component + Auction_Component + 
+             Advanced_MP_Component + Special_Component) * 10;
+
+// Apply MTF alignment bonus
+AlignmentMultiplier = IIf(DW_Alignment AND OTF_Alignment, MTFAlignmentBonus,
+                          IIf(DW_Alignment OR OTF_Alignment, 1.2, 1.0));
+
+FinalScore = BaseScore * AlignmentMultiplier;
+
+// Add adjustments for negative factors
+FinalScore = FinalScore + (FailedAuctionScore * 2) + (PoorStructureScore * 2);
+
+// Ensure minimum score
+FinalScore = Max(FinalScore, 0);
+
+// === RISK GRADING === //
+RiskCode = IIf(FinalScore >= 9.0, 1,    // INSTITUTIONAL
+              IIf(FinalScore >= 7.0, 2,  // LOW RISK
+                 IIf(FinalScore >= 5.0, 3,  // MEDIUM
+                    IIf(FinalScore >= 3.0, 4,   // HIGH
+                       5))));                    // SPECULATIVE
+
+RiskLevel = WriteIf(RiskCode == 1, "INSTITUTIONAL", 
+                   WriteIf(RiskCode == 2, "LOW", 
+                          WriteIf(RiskCode == 3, "MEDIUM", 
+                                 WriteIf(RiskCode == 4, "HIGH", "SPECULATIVE"))));
+
+// Position Sizing with MTF consideration
+SuggestedPosition = IIf(FinalScore >= 9.0 AND DW_Alignment AND OTF_Alignment, 12,
+                       IIf(FinalScore >= 9.0, 10,
+                          IIf(FinalScore >= 7.0, 7,
+                             IIf(FinalScore >= 5.0, 5,
+                                IIf(FinalScore >= 3.0, 3, 1)))));
+
+// === UNIVERSAL FILTER === //
+Filter = Close > 0.01 AND Volume > 0 AND IsMarketOpen;
+
+if(MinStockPrice > 0) {
+    Filter = Filter AND Close >= MinStockPrice;
+}
+
+// === OUTPUT COLUMNS (OPTIMIZED FOR ALL FEATURES) === //
+AddTextColumn(Name(), "Symbol", 1, colorDefault, colorDefault, 55);
+AddColumn(Close, "Price", 1.2, colorDefault, colorDefault, 50);
+
+// MAIN SCORE
+AddColumn(FinalScore, "Score", 1.2, 
+          IIf(FinalScore >= 9.0, colorWhite,
+             IIf(FinalScore >= 7.0, colorBlack,
+                IIf(FinalScore >= 5.0, colorBlack, colorWhite))),
+          IIf(FinalScore >= 9.0, ColorInstitutional,
+             IIf(FinalScore >= 7.0, colorBrightGreen,
+                IIf(FinalScore >= 5.0, colorYellow, colorRed))), 45);
+
+AddTextColumn(RiskLevel, "Grade", 1, 
+              IIf(RiskCode <= 2, colorWhite, colorBlack),
+              IIf(RiskCode == 1, ColorInstitutional,
+                 IIf(RiskCode == 2, colorBrightGreen,
+                    IIf(RiskCode == 3, colorYellow, colorRed))), 50);
+
+// Direction & Position
+AddTextColumn(Direction, "Signal", 1, colorWhite,
+              IIf(Direction == "STRONG BUY", ColorInstitutional,
+                 IIf(Direction == "BUY", colorGreen,
+                    IIf(Direction == "STRONG SELL", colorRed,
+                       IIf(Direction == "SELL", colorOrange, colorDefault)))), 55);
+
+AddColumn(SuggestedPosition, "Pos", 1.0, colorDefault, colorDefault, 30);
+
+// Multi-Timeframe
+AddTextColumn(WriteIf(OTF_Bullish, "?", WriteIf(OTF_Bearish, "?", "-")), "OTF", 1,
+              colorWhite, IIf(OTF_Bullish, colorGreen, IIf(OTF_Bearish, colorRed, colorDefault)), 25);
+
+AddTextColumn(WriteIf(CurrentAboveWeeklyVA, "?", WriteIf(CurrentBelowWeeklyVA, "?", "=")), "WVA", 1,
+              colorDefault, colorDefault, 28);
+
+// PPOC Analysis
+AddColumn(PPOCTest, "PPOC", 1, colorWhite,
+          IIf(PPOCSupport, colorGreen, IIf(PPOCResistance, colorRed, colorDefault)), 35);
+
+AddColumn(POCMigrationUp, "POC?", 1, colorWhite,
+          IIf(POCMigrationUp, colorGreen, colorDefault), 30);
+
+// IB Analysis
+AddColumn(IB_Extension_Ratio, "IBx", 1.1, 
+          IIf(IB_Range_Extension_3x, colorBrightGreen,
+             IIf(IB_Range_Extension_2x, colorGreen, colorYellow)), colorDefault, 30);
+
+// Single Prints & Spikes
+AddColumn(SinglePrintBuying, "SP?", 1, colorWhite,
+          IIf(SinglePrintBuying, colorGreen, colorDefault), 25);
+
+AddColumn(SinglePrintSelling, "SP?", 1, colorWhite,
+          IIf(SinglePrintSelling, colorRed, colorDefault), 25);
+
+AddColumn(LateSpike, "Spike", 1, colorWhite,
+          IIf(LateSpike AND Price1BarROC > 0, colorGreen,
+             IIf(LateSpike AND Price1BarROC < 0, colorRed, colorDefault)), 35);
+
+// Tails
+AddColumn(SignificantUpperTail, "T?", 1, colorWhite,
+          IIf(SignificantUpperTail, colorOrange, colorDefault), 20);
+
+AddColumn(SignificantLowerTail, "T?", 1, colorWhite,
+          IIf(SignificantLowerTail, colorGreen, colorDefault), 20);
+
+// Poor Structure & Failed Auction
+AddColumn(PoorHigh OR PoorLow, "Poor", 1, colorWhite,
+          IIf(PoorHigh OR PoorLow, colorOrange, colorDefault), 30);
+
+AddColumn(FailedAuction, "FA", 1, colorWhite,
+          IIf(FailedAuction, colorRed, colorDefault), 20);
+
+// Volume & Momentum
+AddColumn(RelativeVolume, "RVol", 1.1, 
+          IIf(RelativeVolume > 2, colorBrightGreen, colorDefault), colorDefault, 35);
+
+AddColumn(Price5BarROC, "Mom", 1.1,
+          IIf(Abs(Price5BarROC) > 2, colorGreen, colorDefault), colorDefault, 30);
+
+// Open Dynamics
+AddColumn(OpenToHighPercent, "O-H", 1.1,
+          IIf(OpenToHighPercent > 2.0, colorGreen, colorDefault), colorDefault, 30);
+
+// Key Market Profile
+AddColumn(IsHVL, "HVL", 1, colorWhite, 
+          IIf(IsHVL, ColorHVL, colorDefault), 25);
+
+AddColumn(BalanceBreakoutConfirmed, "BB", 1, colorWhite,
+          IIf(BalanceBreakoutConfirmed, ColorBalance, colorDefault), 20);
+
+AddColumn(KeyLevelScore, "Key", 1.1,
+          IIf(KeyLevelScore > 2.0, colorGreen, colorDefault), colorDefault, 25);
+
+// VWAP
+AddColumn(AboveVWAP, "VW", 1, colorWhite,
+          IIf(AboveVWAP, colorGreen, colorRed), colorDefault, 25);
+
+// Daily VA Position
+AddTextColumn(WriteIf(CurrentAboveVA, "?", WriteIf(CurrentBelowVA, "?", "=")), "DVA", 1,
+              IIf(CurrentAboveVA, colorGreen, IIf(CurrentBelowVA, colorRed, colorDefault)),
+              colorDefault, 28);
+
+// === PLOTTING === //
+Plot(Close, "Price", colorDefault, styleCandle);
+
+// Daily Levels
+Plot(TodayOpen, "Open", colorBlue, styleLine);
+Plot(PD_POC, "Daily POC", colorBlue, styleLine | styleThick);
+Plot(PDVA_High_Enhanced, "Daily VA High", colorGreen, styleDashed);
+Plot(PDVA_Low_Enhanced, "Daily VA Low", colorRed, styleDashed);
+
+// Weekly Levels
+Plot(WeeklyPOC, "Weekly POC", ColorInstitutional, styleLine | styleThick);
+Plot(WeeklyVA_High, "Weekly VA High", colorDeepBlue, styleDashed | styleThick);
+Plot(WeeklyVA_Low, "Weekly VA Low", colorDeepBlue, styleDashed | styleThick);
+
+// Signal Shapes
+PlotShapes(IIf(FinalScore >= 9.0 AND DW_Alignment AND OTF_Alignment, shapeUpArrow, shapeNone), 
+           ColorInstitutional, 0, Low * 0.99, 20);
+PlotShapes(IIf(FinalScore >= 7.0 AND FinalScore < 9.0, shapeUpTriangle, shapeNone), 
+           colorGreen, 0, Low * 0.995, 10);
+
+// Market Profile Event Markers
+PlotShapes(IsHVL * shapeHollowCircle, ColorHVL, 0, High * 1.01, 8);
+PlotShapes(IsLVN * shapeSmallSquare, ColorLVN, 0, Low * 0.99, 6);
+
+// === ALERTS === //
+AlertIf(FinalScore >= 9.0 AND DW_Alignment AND OTF_Alignment, "ALERT", 
+        "??? PERFECT MTF ALIGNMENT: " + Name() + " Score: " + NumToStr(FinalScore, 1.2), 1);
+AlertIf(FinalScore >= 7.0 AND FinalScore < 9.0, "ALERT", 
+        "? HIGH QUALITY MTF: " + Name() + " Score: " + NumToStr(FinalScore, 1.2), 2);
+AlertIf(OTF_Bullish AND WeeklyUptrend, "ALERT", 
+        "?? BULLISH MTF: " + Name() + " - OTF Up + Weekly Up", 3);
+
+// === MULTI-TIMEFRAME INTERPRETATION GUIDE === //
+/*
+ADVANCED MULTI-TIMEFRAME MARKET PROFILE RANKING
+================================================
+
+This scanner integrates Weekly Profile and One Time Framing (OTF) 
+with daily Market Profile analysis for superior ranking.
+
+KEY CONCEPTS:
+-------------
+1. WEEKLY PROFILE: Analyzes weekly value areas and POC to understand
+   longer-term participant positioning
+
+2. ONE TIME FRAMING (OTF): Tracks if daily value areas are consistently
+   moving higher (bullish OTF) or lower (bearish OTF) over multiple days
+   - Indicates institutional directional conviction
+
+3. MULTI-TIMEFRAME ALIGNMENT: Best trades occur when Daily, Weekly, and
+   OTF all point in the same direction
+
+SCORING BREAKDOWN:
+------------------
+- Daily Market Profile (30%): Traditional MP analysis
+- Weekly Profile (20%): Position relative to weekly value areas
+- Multi-Timeframe (20%): OTF and alignment scores
+- Technical (15%): Volume, momentum, trend
+- Structure (10%): Patterns, OR, IB
+- Special (5%): D-shape, liquidity
+
+ENHANCED SIGNALS:
+-----------------
+- STRONG BUY: Daily + Weekly + OTF all bullish
+- BUY: Majority of timeframes bullish
+- STRONG SELL: Daily + Weekly + OTF all bearish
+- SELL: Majority of timeframes bearish
+- NEUTRAL: Mixed signals
+
+BEST PRACTICES:
+---------------
+1. Focus on scores above 9.0 with full MTF alignment
+2. Check OTF% - above 70% shows strong directional bias
+3. D-W Align + OTF Align = Highest probability trades
+4. Weekly VA position adds context for swing trades
+5. Use Position % as guide - up to 12% for perfect setups
+
+The scanner ranks ALL stocks giving you a complete multi-timeframe
+Market Profile analysis for superior trade selection.
+*/
